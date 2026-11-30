@@ -4,6 +4,8 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
+import android.os.Environment
+import android.provider.OpenableColumns
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -23,6 +25,12 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.documentfile.provider.DocumentFile
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FileOutputStream
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -38,19 +46,20 @@ private val accent = Color(0xFFD8A34A)
 private val muted = Color(0xFF929BA9)
 private val white = Color(0xFFF1F3F6)
 
-// Имя пакета порта VinTeRuS
 private const val PORT_PACKAGE = "com.mafia2re.game"
 
 @Composable fun LauncherUi() {
     val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences("mml_prefs", android.content.Context.MODE_PRIVATE) }
+    val scope = rememberCoroutineScope()
     var tab by remember { mutableStateOf("Главная") }
     var preset by remember { mutableStateOf("Низкий") }
     
     var gameFolder by remember { mutableStateOf(prefs.getString("game_folder", null)?.let(Uri::parse)) }
     var notice by remember { mutableStateOf("") }
+    var isCopying by remember { mutableStateOf(false) }
+    var copyProgress by remember { mutableStateOf("") }
     
-    // Проверяем, установлен ли порт
     val isPortInstalled = remember {
         try {
             context.packageManager.getPackageInfo(PORT_PACKAGE, 0)
@@ -65,7 +74,7 @@ private const val PORT_PACKAGE = "com.mafia2re.game"
             try { context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (_: Exception) { }
             gameFolder = uri
             prefs.edit().putString("game_folder", uri.toString()).apply()
-            notice = "Папка игры подключена. Не забудьте, что порт ждет файлы в 'Internal storage/Mafia II'."
+            notice = "Папка игры подключена."
         }
     }
 
@@ -123,9 +132,6 @@ private const val PORT_PACKAGE = "com.mafia2re.game"
                                     color = white, fontWeight = FontWeight.Medium
                                 )
                             }
-                            if (!isPortInstalled) {
-                                Text("Скачайте и установите APK порта с GitHub разработчика.", color = muted, fontSize = 12.sp)
-                            }
                         }
                         CardBox("Файлы Mafia II") {
                             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -139,11 +145,45 @@ private const val PORT_PACKAGE = "com.mafia2re.game"
                                     Text("Выбрать")
                                 }
                             }
-                            Spacer(Modifier.height(8.dp))
-                            Text(
-                                "⚠ Внимание: порт VinTeRuS ищет файлы игры строго в папке 'Internal storage/Mafia II'. Убедитесь, что файлы лежат там!",
-                                color = Color(0xFFFFAA00), fontSize = 12.sp
-                            )
+                            
+                            Spacer(Modifier.height(12.dp))
+                            
+                            Button(
+                                onClick = {
+                                    if (gameFolder == null) {
+                                        notice = "Сначала выберите папку с игрой!"
+                                        return@Button
+                                    }
+                                    isCopying = true
+                                    copyProgress = "Подготовка..."
+                                    scope.launch(Dispatchers.IO) {
+                                        val success = copyGameFiles(context, gameFolder!!) { progress ->
+                                            copyProgress = progress
+                                        }
+                                        withContext(Dispatchers.Main) {
+                                            isCopying = false
+                                            if (success) {
+                                                notice = "Файлы успешно скопированы в 'Internal storage/Mafia II'!"
+                                            } else {
+                                                notice = "Ошибка копирования. Проверьте разрешения и свободное место."
+                                            }
+                                        }
+                                    }
+                                },
+                                enabled = !isCopying,
+                                modifier = Modifier.fillMaxWidth(),
+                                colors = ButtonDefaults.buttonColors(containerColor = accent, contentColor = Color(0xFF16120B))
+                            ) {
+                                if (isCopying) {
+                                    CircularProgressIndicator(modifier = Modifier.size(24.dp), color = Color(0xFF16120B), strokeWidth = 2.dp)
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(copyProgress, fontSize = 14.sp)
+                                } else {
+                                    Icon(Icons.Default.Download, null)
+                                    Spacer(Modifier.width(8.dp))
+                                    Text("Подготовить файлы (Скопировать)", fontWeight = FontWeight.Bold)
+                                }
+                            }
                         }
                     }
                     "Настройки" -> CardBox("Графика и производительность") {
@@ -155,8 +195,7 @@ private const val PORT_PACKAGE = "com.mafia2re.game"
                         }
                     }
                     "Движок" -> CardBox("Информация о порте") {
-                        Text("Лаунчер управляет нативным портом Mafia II от VinTeRuS (рекомпиляция под ARM64 + DXVK).", color = muted, fontSize = 12.sp)
-                        Text("PhysX работает на CPU. Убедитесь, что рядом с игрой лежат DLL PhysX 2.8.3.", color = muted, fontSize = 12.sp)
+                        Text("Лаунчер автоматически копирует файлы игры в папку, которую ожидает порт (Internal storage/Mafia II).", color = muted, fontSize = 12.sp)
                     }
                 }
 
@@ -195,6 +234,57 @@ private const val PORT_PACKAGE = "com.mafia2re.game"
                 }
             }
         }
+    }
+}
+
+// Функция для копирования файлов
+suspend fun copyGameFiles(context: android.content.Context, treeUri: Uri, onProgress: (String) -> Unit): Boolean {
+    try {
+        val root = DocumentFile.fromTreeUri(context, treeUri) ?: return false
+        val destDir = File(Environment.getExternalStorageDirectory(), "Mafia II")
+        if (!destDir.exists()) destDir.mkdirs()
+
+        val files = root.listFiles()
+        var totalFiles = 0
+        var copiedFiles = 0
+
+        // Сначала считаем общее количество файлов (для прогресса)
+        fun countFiles(dir: DocumentFile) {
+            dir.listFiles().forEach { file ->
+                if (file.isDirectory) countFiles(file) else totalFiles++
+            }
+        }
+        countFiles(root)
+        
+        onProgress("Найдено файлов: $totalFiles")
+
+        suspend fun copyRecursive(source: DocumentFile, dest: File) {
+            if (source.isDirectory) {
+                if (!dest.exists()) dest.mkdirs()
+                source.listFiles().forEach { child ->
+                    copyRecursive(child, File(dest, child.name ?: "unknown"))
+                }
+            } else if (source.isFile) {
+                val fileName = source.name ?: "unknown"
+                val destFile = File(dest, fileName)
+                context.contentResolver.openInputStream(source.uri)?.use { input ->
+                    FileOutputStream(destFile).use { output ->
+                        input.copyTo(output)
+                    }
+                }
+                copiedFiles++
+                if (copiedFiles % 50 == 0) {
+                    onProgress("Скопировано: $copiedFiles / $totalFiles")
+                }
+            }
+        }
+
+        copyRecursive(root, destDir)
+        onProgress("Готово! Скопировано: $copiedFiles")
+        return true
+    } catch (e: Exception) {
+        e.printStackTrace()
+        return false
     }
 }
 
