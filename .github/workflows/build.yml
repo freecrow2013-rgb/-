@@ -11,11 +11,10 @@ jobs:
           distribution: temurin
           java-version: '17'
       
-      # Этот шаг создаст файлы gradlew, gradlew.bat и папку gradle
+      # ИЗМЕНЕНО: Версия Gradle 8.7 -> 8.9
       - name: Setup Gradle Wrapper
-        run: gradle wrapper --gradle-version 8.7
+        run: gradle wrapper --gradle-version 8.9
 
-      # Теперь сборка должна пройти
       - name: Build debug APK
         run: ./gradlew assembleDebug
       
